@@ -1,0 +1,107 @@
+# Compila el instalador de Windows (CleanMyCompu-Setup-vX.Y.Z.exe) en un
+# runner de Windows y lo sube al Release vX.Y.Z (junto al .dmg de Mac).
+# La version sale de updater.py (__version__) y tiene que coincidir con installer.iss.
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+  push:
+    branches: [claude/bold-ritchie-nnuw3g]
+    paths:
+      - "*.py"
+      - "installer.iss"
+      - "assets/**"
+      - ".github/workflows/build-windows.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Leer version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path updater.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $iss = (Select-String -Path installer.iss -Pattern '#define AppVersion "([^"]+)"').Matches[0].Groups[1].Value
+          if ($v -ne $iss) { throw "Version distinta: updater.py=$v installer.iss=$iss" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Version: $v"
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install PySide6 send2trash psutil pyinstaller imagehash Pillow requests
+
+      - name: Generar icono .ico
+        run: |
+          python -c "from PySide6.QtWidgets import QApplication; import sys; app = QApplication(sys.argv); from icons import make_logo_pixmap; pm = make_logo_pixmap(size=256, bg='#1D1D1F', fg='#FFFFFF', radius_ratio=0.225, padding_ratio=0.09); pm.setDevicePixelRatio(1.0); assert pm.save('assets/AppIcon.ico', 'ICO')"
+
+      - name: Compilar .exe (PyInstaller)
+        run: >
+          pyinstaller --windowed --name CleanMyCompu
+          --icon assets\AppIcon.ico
+          --add-data "assets;assets"
+          --collect-all encodings
+          --collect-submodules PySide6
+          --collect-submodules psutil
+          --hidden-import PySide6.QtSvg
+          --hidden-import psutil._psutil_windows
+          --hidden-import PIL.Image
+          --hidden-import PIL.JpegImagePlugin
+          --hidden-import PIL.PngImagePlugin
+          --hidden-import PIL.BmpImagePlugin
+          --hidden-import PIL.TiffImagePlugin
+          --hidden-import PIL.WebPImagePlugin
+          --hidden-import imagehash
+          --hidden-import numpy
+          --collect-submodules numpy
+          --exclude-module scipy
+          --exclude-module matplotlib
+          --exclude-module pytest
+          --clean --noconfirm main.py
+
+      - name: Prueba rapida (la app arranca y no se cae en 20 s)
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "dist\CleanMyCompu\CleanMyCompu.exe" -PassThru
+          Start-Sleep -Seconds 20
+          if ($p.HasExited) { throw "La app se cerro sola (exit code $($p.ExitCode))" }
+          Stop-Process -Id $p.Id -Force
+          Write-Host "OK: la app sigue corriendo despues de 20 s"
+
+      - name: Armar instalador (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC fallo ($LASTEXITCODE)" }
+          Get-ChildItem installer_output
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CleanMyCompu-Setup-v${{ steps.ver.outputs.version }}
+          path: installer_output/*.exe
+
+      - name: Subir al Release v${{ steps.ver.outputs.version }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v${{ steps.ver.outputs.version }}"
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) { Write-Host "No existe el release $tag; queda solo como artifact."; exit 0 }
+          gh release upload $tag (Get-ChildItem installer_output\*.exe).FullName --clobber
